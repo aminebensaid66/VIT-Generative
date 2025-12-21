@@ -24,12 +24,12 @@ wheels/
 venv/
 env/
 ENV/
-
-# PyTorch
-*.pth
-*.pt
+data/
+# PyTorch Models (large files - track separately with Git LFS if needed)
 models/*.pth
 models/*.pt
+# Exception: Keep best model metadata
+!models/best_vit_antenna_model.pth
 
 # Jupyter Notebook
 .ipynb_checkpoints
@@ -53,3 +53,5 @@ Thumbs.db
 # Results
 results/*.png
 results/*.json
+data/
+models/

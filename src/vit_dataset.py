@@ -54,6 +54,45 @@ class AntennaSpecsImageDataset(Dataset):
         return image, config
 
 
+class AntennaSpecsNumpyDataset(Dataset):
+    """
+    Dataset PyTorch pour charger les images depuis un fichier .npy
+    et les configurations d'antennes associées
+    """
+    def __init__(self, images_npy_path, Moutput, transform=None):
+        """
+        Args:
+            images_npy_path: Chemin vers le fichier .npy contenant toutes les images
+            Moutput: Matrice des configurations (5, nb_samples)
+            transform: Transformations à appliquer aux images
+        """
+        self.images = np.load(images_npy_path)  # Shape: (nb_samples, H, W, 3)
+        self.Moutput = Moutput.T  # Transposer pour avoir (nb_samples, 5)
+        self.transform = transform
+        
+        # Vérifier la cohérence
+        if len(self.images) != len(self.Moutput):
+            raise ValueError(f"Nombre d'images ({len(self.images)}) != nombre de configs ({len(self.Moutput)})")
+        
+    def __len__(self):
+        return len(self.Moutput)
+    
+    def __getitem__(self, idx):
+        # Récupérer l'image depuis le array numpy
+        image_array = self.images[idx]  # Shape: (H, W, 3), dtype: uint8
+        
+        # Convertir en PIL Image
+        image = Image.fromarray(image_array)
+        
+        if self.transform:
+            image = self.transform(image)
+        
+        # Configuration cible (nombre d'antennes par anneau)
+        config = torch.tensor(self.Moutput[idx], dtype=torch.float32)
+        
+        return image, config
+
+
 def get_vit_transforms(training=True):
     """
     Retourne les transformations appropriées pour ViT
@@ -83,7 +122,7 @@ def get_vit_transforms(training=True):
         ])
 
 
-def create_dataloaders(data_dir, batch_size=16, num_workers=2):
+def create_dataloaders(data_dir, batch_size=16, num_workers=2, use_npy=False):
     """
     Crée les dataloaders pour l'entraînement et le test
     
@@ -91,6 +130,7 @@ def create_dataloaders(data_dir, batch_size=16, num_workers=2):
         data_dir: Dossier contenant les données (avec training_images/, test_images/, etc.)
         batch_size: Taille des batches
         num_workers: Nombre de workers pour le chargement des données
+        use_npy: Si True, charge les images depuis les fichiers .npy au lieu des PNG
     
     Returns:
         train_loader, test_loader: DataLoaders PyTorch
@@ -103,28 +143,49 @@ def create_dataloaders(data_dir, batch_size=16, num_workers=2):
     Moutput_training_norm = Moutput_training / 10.0
     Moutput_test_norm = Moutput_test / 10.0
     
-    # Créer les datasets
-    train_dataset = AntennaSpecsImageDataset(
-        image_dir=os.path.join(data_dir, 'training_images'),
-        Moutput=Moutput_training_norm,
-        transform=get_vit_transforms(training=True),
-        prefix='spec_image'
-    )
-    
-    test_dataset = AntennaSpecsImageDataset(
-        image_dir=os.path.join(data_dir, 'test_images'),
-        Moutput=Moutput_test_norm,
-        transform=get_vit_transforms(training=False),
-        prefix='spec_image'
-    )
+    # Créer les datasets selon le mode choisi
+    if use_npy:
+        print("📦 Chargement des images depuis les fichiers .npy")
+        train_dataset = AntennaSpecsNumpyDataset(
+            images_npy_path=os.path.join(data_dir, 'training_images_matrix.npy'),
+            Moutput=Moutput_training_norm,
+            transform=get_vit_transforms(training=True)
+        )
+        
+        test_dataset = AntennaSpecsNumpyDataset(
+            images_npy_path=os.path.join(data_dir, 'test_images_matrix.npy'),
+            Moutput=Moutput_test_norm,
+            transform=get_vit_transforms(training=False)
+        )
+    else:
+        print("🖼️  Chargement des images depuis les fichiers PNG")
+        train_dataset = AntennaSpecsImageDataset(
+            image_dir=os.path.join(data_dir, 'training_images'),
+            Moutput=Moutput_training_norm,
+            transform=get_vit_transforms(training=True),
+            prefix='spec_image'
+        )
+        
+        test_dataset = AntennaSpecsImageDataset(
+            image_dir=os.path.join(data_dir, 'test_images'),
+            Moutput=Moutput_test_norm,
+            transform=get_vit_transforms(training=False),
+            prefix='spec_image'
+        )
     
     # Créer les dataloaders
+    # Désactiver pin_memory sur MPS (pas supporté)
+    use_pin_memory = torch.cuda.is_available()
+    # persistent_workers désactivé pour économiser mémoire
+    use_persistent = False
+    
     train_loader = torch.utils.data.DataLoader(
         train_dataset, 
         batch_size=batch_size, 
         shuffle=True, 
         num_workers=num_workers,
-        pin_memory=True
+        pin_memory=use_pin_memory,
+        persistent_workers=use_persistent if num_workers > 0 else False
     )
     
     test_loader = torch.utils.data.DataLoader(
@@ -132,7 +193,8 @@ def create_dataloaders(data_dir, batch_size=16, num_workers=2):
         batch_size=batch_size, 
         shuffle=False, 
         num_workers=num_workers,
-        pin_memory=True
+        pin_memory=use_pin_memory,
+        persistent_workers=use_persistent if num_workers > 0 else False
     )
     
     return train_loader, test_loader

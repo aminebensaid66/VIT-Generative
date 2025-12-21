@@ -275,11 +275,16 @@ def main():
     
     # Charger les données de test
     print("📂 Chargement des données de test...")
+    
+    # Vérifier si les fichiers .npy existent
+    use_npy = os.path.exists(os.path.join(data_dir, 'test_images_matrix.npy'))
+    
     try:
         _, test_loader = create_dataloaders(
             data_dir=data_dir,
             batch_size=32,
-            num_workers=2
+            num_workers=2,
+            use_npy=use_npy
         )
         print(f"✅ Test batches: {len(test_loader)}\n")
     except Exception as e:

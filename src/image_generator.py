@@ -6,8 +6,10 @@ Génère des diagrammes polaires réalistes en noir sur fond blanc
 
 import numpy as np
 import matplotlib.pyplot as plt
+import scipy.io
 import os
 from tqdm import tqdm
+import shutil
 
 
 def calculate_antenna_pattern(elements_per_ring, theta0_deg):
@@ -202,6 +204,27 @@ if __name__ == "__main__":
     generate_all_images(Minput_test, Moutput_test, test_images_dir, 
                        prefix='spec_image', image_size=256)
     
+    # Sauvegarder les matrices dans data_dir aux formats .mat et .npy
+    print("\n💾 Sauvegarde des matrices dans le dossier data/...")
+    
+    # Sauvegarder les matrices d'entraînement
+    np.save(os.path.join(data_dir, 'Minput_training.npy'), Minput_training)
+    np.save(os.path.join(data_dir, 'Moutput_training.npy'), Moutput_training)
+    scipy.io.savemat(os.path.join(data_dir, 'Minput_training.mat'), 
+                     {'Minput_training': Minput_training})
+    scipy.io.savemat(os.path.join(data_dir, 'Moutput_training.mat'), 
+                     {'Moutput_training': Moutput_training})
+    
+    # Sauvegarder les matrices de test
+    np.save(os.path.join(data_dir, 'Minput_test.npy'), Minput_test)
+    np.save(os.path.join(data_dir, 'Moutput_test.npy'), Moutput_test)
+    scipy.io.savemat(os.path.join(data_dir, 'Minput_test.mat'), 
+                     {'Minput_test': Minput_test})
+    scipy.io.savemat(os.path.join(data_dir, 'Moutput_test.mat'), 
+                     {'Moutput_test': Moutput_test})
+    
+    print("✅ Matrices sauvegardées aux formats .mat et .npy")
+    
     print("\n" + "="*80)
-    print("✅ Toutes les images ont été générées avec succès!")
+    print("✅ Toutes les images et matrices ont été générées avec succès!")
     print("="*80 + "\n")

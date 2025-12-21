@@ -23,12 +23,6 @@ pip3 install -r requirements.txt
 ### 3️⃣ Exécuter le Pipeline Complet
 
 ```bash
-./run_pipeline.sh
-```
-
-**OU exécuter manuellement :**
-
-```bash
 cd src
 
 # Étape 1 : Générer les images

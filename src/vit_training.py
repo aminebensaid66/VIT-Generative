@@ -29,9 +29,12 @@ def clear_console():
     print("="*80 + "\n")
 
 
-def train_one_epoch(model, train_loader, criterion, optimizer, device, epoch):
+def train_one_epoch(model, train_loader, criterion, optimizer, device, epoch, accumulation_steps=4):
     """
     Entraîne le modèle pour une époque
+    
+    Args:
+        accumulation_steps: Nombre de mini-batches avant MAJ des poids (simule batch plus gros)
     
     Returns:
         avg_loss: Perte moyenne sur l'époque
@@ -41,7 +44,9 @@ def train_one_epoch(model, train_loader, criterion, optimizer, device, epoch):
     
     pbar = tqdm(train_loader, desc=f"Epoch {epoch}", leave=False)
     
-    for images, targets in pbar:
+    optimizer.zero_grad()  # Reset une seule fois au début
+    
+    for batch_idx, (images, targets) in enumerate(pbar):
         images = images.to(device)
         targets = targets.to(device)
         
@@ -49,13 +54,19 @@ def train_one_epoch(model, train_loader, criterion, optimizer, device, epoch):
         outputs = model(images)
         loss = criterion(outputs, targets)
         
-        # Backward pass
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+        # Normaliser la loss par accumulation_steps
+        loss = loss / accumulation_steps
         
-        running_loss += loss.item()
-        pbar.set_postfix({'loss': f'{loss.item():.4f}'})
+        # Backward pass
+        loss.backward()
+        
+        # Mettre à jour les poids seulement tous les accumulation_steps
+        if (batch_idx + 1) % accumulation_steps == 0 or (batch_idx + 1) == len(train_loader):
+            optimizer.step()
+            optimizer.zero_grad()
+        
+        running_loss += loss.item() * accumulation_steps  # Dénormaliser pour l'affichage
+        pbar.set_postfix({'loss': f'{loss.item() * accumulation_steps:.4f}'})
     
     avg_loss = running_loss / len(train_loader)
     return avg_loss
@@ -157,7 +168,7 @@ def main():
     
     # Hyperparamètres
     config = {
-        'batch_size': 16,
+        'batch_size': 8,  # Réduit pour limiter utilisation mémoire (<16GB)
         'num_epochs': 50,
         'learning_rate': 1e-4,
         'weight_decay': 0.01,
@@ -165,7 +176,8 @@ def main():
         'num_rings': 5,
         'pretrained': True,
         'freeze_encoder': False,  # True pour entraîner seulement la tête
-        'num_workers': 2
+        'num_workers': 0,  # 0 = chargement séquentiel (économise mémoire)
+        'resume_from_epoch': 20  # None pour commencer depuis le début, sinon numéro d'epoch
     }
     
     print("📋 Configuration:")
@@ -174,20 +186,40 @@ def main():
     print()
     
     # Device
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"🖥️  Device: {device}")
-    if torch.cuda.is_available():
+    if torch.backends.mps.is_available():
+        device = torch.device('mps')
+        print(f"🖥️  Device: {device} (Apple Silicon GPU)")
+    elif torch.cuda.is_available():
+        device = torch.device('cuda')
+        print(f"🖥️  Device: {device}")
         print(f"   GPU: {torch.cuda.get_device_name(0)}")
+    else:
+        device = torch.device('cpu')
+        print(f"🖥️  Device: {device}")
+    
+    # Optimisations PyTorch
+    if device.type == 'cuda':
+        torch.backends.cudnn.benchmark = True
+        print("   ⚡ CUDA optimizations enabled")
+    elif device.type == 'mps':
+        print("   ⚡ MPS optimizations enabled")
+    
     print()
     
     # ========== DONNÉES ==========
     
     print("📂 Chargement des données...")
+    
+    # Vérifier si les fichiers .npy existent
+    use_npy = (os.path.exists(os.path.join(data_dir, 'training_images_matrix.npy')) and 
+               os.path.exists(os.path.join(data_dir, 'test_images_matrix.npy')))
+    
     try:
         train_loader, test_loader = create_dataloaders(
             data_dir=data_dir,
             batch_size=config['batch_size'],
-            num_workers=config['num_workers']
+            num_workers=config['num_workers'],
+            use_npy=use_npy
         )
         print(f"   ✅ Training batches: {len(train_loader)}")
         print(f"   ✅ Test batches: {len(test_loader)}")
@@ -233,21 +265,50 @@ def main():
     
     # ========== ENTRAÎNEMENT ==========
     
-    print("🚀 Début de l'entraînement...\n")
-    
+    # Reprendre depuis un checkpoint si demandé
+    start_epoch = 1
     history = {
         'train_loss': [],
         'val_loss': [],
         'val_mae': []
     }
-    
     best_val_loss = float('inf')
     best_epoch = 0
     
-    for epoch in range(1, config['num_epochs'] + 1):
-        # Entraînement
+    if config.get('resume_from_epoch'):
+        resume_epoch = config['resume_from_epoch']
+        checkpoint_path = os.path.join(models_dir, f'checkpoint_epoch_{resume_epoch}.pth')
+        
+        if os.path.exists(checkpoint_path):
+            print(f"📂 Chargement du checkpoint epoch {resume_epoch}...")
+            checkpoint = torch.load(checkpoint_path, map_location=device)
+            
+            model.load_state_dict(checkpoint['model_state_dict'])
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+            history = checkpoint['history']
+            start_epoch = resume_epoch + 1
+            
+            # Trouver le meilleur epoch précédent
+            if history['val_loss']:
+                best_val_loss = min(history['val_loss'])
+                best_epoch = history['val_loss'].index(best_val_loss) + 1
+            
+            print(f"✅ Checkpoint chargé depuis epoch {resume_epoch}")
+            print(f"   Train Loss: {history['train_loss'][-1]:.4f}")
+            print(f"   Val Loss: {history['val_loss'][-1]:.4f}")
+            print(f"   Val MAE: {history['val_mae'][-1]:.2f} antennes")
+            print(f"   Meilleur epoch jusqu'à présent: {best_epoch} (Val Loss: {best_val_loss:.4f})")
+            print(f"   Reprise à partir de l'epoch {start_epoch}\n")
+        else:
+            print(f"⚠️  Checkpoint epoch {resume_epoch} introuvable: {checkpoint_path}")
+            print(f"   Démarrage depuis le début...\n")
+    
+    print("🚀 Début de l'entraînement...\n")
+    
+    for epoch in range(start_epoch, config['num_epochs'] + 1):
+        # Entraînement (batch_size=8 x accumulation=4 = équivalent batch_size=32)
         train_loss = train_one_epoch(
-            model, train_loader, criterion, optimizer, device, epoch
+            model, train_loader, criterion, optimizer, device, epoch, accumulation_steps=4
         )
         
         # Validation
