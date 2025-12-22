@@ -1,236 +1,176 @@
-"""
-Dataset PyTorch pour charger les images de spécifications d'antennes
-et les configurations d'antennes associées
-"""
-
-import torch
-from torch.utils.data import Dataset
 import numpy as np
+import matplotlib.pyplot as plt
+from scipy.signal import find_peaks
+import scipy.io
 import os
-from PIL import Image
-from torchvision import transforms
+import sys
 
+# ==========================================================
+# Console separator
+# ==========================================================
+def clear_console(): 
+    print("\n" + "="*80 + "\n" + " "*30 + "NOUVELLE EXÉCUTION\n" + "="*80 + "\n")
 
-class AntennaSpecsImageDataset(Dataset):
-    """
-    Dataset PyTorch pour charger les images de spécifications
-    et les configurations d'antennes associées
-    """
-    def __init__(self, image_dir, Moutput, transform=None, prefix='spec_image'):
-        """
-        Args:
-            image_dir: Dossier contenant les images générées
-            Moutput: Matrice des configurations (5, nb_samples)
-            transform: Transformations à appliquer aux images
-            prefix: Préfixe des noms de fichiers images
-        """
-        self.image_dir = image_dir
-        self.Moutput = Moutput.T  # Transposer pour avoir (nb_samples, 5)
-        self.transform = transform
-        self.prefix = prefix
-        
-        # Vérifier que les images existent
-        self.image_paths = []
-        for idx in range(len(self.Moutput)):
-            img_path = os.path.join(self.image_dir, f'{self.prefix}_{idx}.png')
-            if not os.path.exists(img_path):
-                raise FileNotFoundError(f"Image introuvable: {img_path}")
-            self.image_paths.append(img_path)
-        
-    def __len__(self):
-        return len(self.Moutput)
-    
-    def __getitem__(self, idx):
-        # Charger l'image
-        img_path = self.image_paths[idx]
-        image = Image.open(img_path).convert('RGB')
-        
-        if self.transform:
-            image = self.transform(image)
-        
-        # Configuration cible (nombre d'antennes par anneau)
-        config = torch.tensor(self.Moutput[idx], dtype=torch.float32)
-        
-        return image, config
+clear_console()
 
+# ==========================================================
+# PARAMETERS
+# ==========================================================
+nb_samples = 50000
+max_rings = 5
+max_elements = 10
+theta0_max_deg = 180
 
-class AntennaSpecsNumpyDataset(Dataset):
-    """
-    Dataset PyTorch pour charger les images depuis un fichier .npy
-    et les configurations d'antennes associées
-    """
-    def __init__(self, images_npy_path, Moutput, transform=None):
-        """
-        Args:
-            images_npy_path: Chemin vers le fichier .npy contenant toutes les images
-            Moutput: Matrice des configurations (5, nb_samples)
-            transform: Transformations à appliquer aux images
-        """
-        self.images = np.load(images_npy_path)  # Shape: (nb_samples, H, W, 3)
-        self.Moutput = Moutput.T  # Transposer pour avoir (nb_samples, 5)
-        self.transform = transform
-        
-        # Vérifier la cohérence
-        if len(self.images) != len(self.Moutput):
-            raise ValueError(f"Nombre d'images ({len(self.images)}) != nombre de configs ({len(self.Moutput)})")
-        
-    def __len__(self):
-        return len(self.Moutput)
-    
-    def __getitem__(self, idx):
-        # Récupérer l'image depuis le array numpy
-        image_array = self.images[idx]  # Shape: (H, W, 3), dtype: uint8
-        
-        # Convertir en PIL Image
-        image = Image.fromarray(image_array)
-        
-        if self.transform:
-            image = self.transform(image)
-        
-        # Configuration cible (nombre d'antennes par anneau)
-        config = torch.tensor(self.Moutput[idx], dtype=torch.float32)
-        
-        return image, config
+carrierFreq = 2.45e9
+c = 3e8
+lambda_ = c / carrierFreq
+k = 2 * np.pi / lambda_
+r0 = 0.2 * lambda_
+delta_r = 0.5 * lambda_
 
+np.random.seed(46)
 
-def get_vit_transforms(training=True):
-    """
-    Retourne les transformations appropriées pour ViT
-    
-    Args:
-        training: Si True, ajoute de l'augmentation de données
-    
-    Returns:
-        transforms.Compose: Pipeline de transformations
-    """
-    if training:
-        return transforms.Compose([
-            transforms.Resize((224, 224)),
-            transforms.RandomHorizontalFlip(p=0.3),
-            transforms.RandomRotation(degrees=10),
-            transforms.ColorJitter(brightness=0.1, contrast=0.1, saturation=0.1),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], 
-                               std=[0.229, 0.224, 0.225])
-        ])
+# ==========================================================
+# DATA DIRECTORY
+# ==========================================================
+script_dir = os.path.dirname(os.path.abspath(__file__))
+data_dir = os.path.join(script_dir, "data")
+os.makedirs(data_dir, exist_ok=True)
+
+# ==========================================================
+# INITIALIZATION
+# ==========================================================
+Moutput = np.zeros((max_rings, nb_samples))  # Architecture
+Minput  = np.zeros((4, nb_samples))          # [MainLobe, SSL, HPBW, theta0]
+
+# ==========================================================
+# DATA GENERATION
+# ==========================================================
+for sample_idx in range(nb_samples):
+
+    # --- Random architecture ---
+    while True:
+        elements_per_ring = np.random.randint(0, max_elements + 1, size=max_rings)
+        if np.any(elements_per_ring > 0):
+            break
+    Moutput[:, sample_idx] = elements_per_ring
+
+    # --- Random steering angle ---
+    theta0deg = np.random.uniform(0, theta0_max_deg)
+    theta0 = np.deg2rad(theta0deg)
+    phi0 = 0
+
+    # --- Ring radii ---
+    radii = r0 + delta_r * np.arange(max_rings)
+
+    # --- Array factor ---
+    theta = np.linspace(0, 2 * np.pi, 1000)
+    AF_az = np.zeros_like(theta, dtype=complex)
+
+    for ring in range(max_rings):
+        a = radii[ring]
+        N = elements_per_ring[ring]
+        if N == 0:
+            continue
+
+        phi_n = 2 * np.pi * np.arange(N) / N
+        for n in range(N):
+            phase = k * a * (
+                np.sin(theta) * np.cos(-phi_n[n])
+                - np.sin(theta0) * np.cos(-phi_n[n])
+            )
+            AF_az += np.exp(1j * phase)
+
+    # --- Normalization ---
+    AF_abs = np.abs(AF_az)
+    AF_norm = AF_abs / (np.max(AF_abs) + np.finfo(float).eps)
+    AF_dB = 20 * np.log10(AF_norm + np.finfo(float).eps)
+    AF_dB[AF_dB < -40] = -40
+    theta_deg = np.rad2deg(theta)
+
+    # --- Main lobe gain (non-normalized) ---
+    maxVal_non_norm = 20 * np.log10(np.max(AF_abs) + np.finfo(float).eps)
+
+    # --- HPBW ---
+    maxIdx = np.argmax(AF_dB)
+    halfPower = AF_dB[maxIdx] - 3
+
+    AF_dB_ext = np.concatenate((AF_dB, AF_dB, AF_dB))
+    theta_ext = np.concatenate((theta_deg - 360, theta_deg, theta_deg + 360))
+    maxIdx_ext = maxIdx + len(theta_deg)
+
+    left = np.where(AF_dB_ext[:maxIdx_ext] <= halfPower)[0]
+    right = np.where(AF_dB_ext[maxIdx_ext:] <= halfPower)[0]
+
+    if len(left) == 0 or len(right) == 0:
+        HPBW = 180
     else:
-        return transforms.Compose([
-            transforms.Resize((224, 224)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], 
-                               std=[0.229, 0.224, 0.225])
-        ])
+        HPBW = theta_ext[maxIdx_ext + right[0]] - theta_ext[left[-1]]
 
+    # --- SSL ---
+    peaks, _ = find_peaks(AF_norm, distance=5)
+    pk = AF_norm[peaks]
 
-def create_dataloaders(data_dir, batch_size=16, num_workers=2, use_npy=False):
-    """
-    Crée les dataloaders pour l'entraînement et le test
-    
-    Args:
-        data_dir: Dossier contenant les données (avec training_images/, test_images/, etc.)
-        batch_size: Taille des batches
-        num_workers: Nombre de workers pour le chargement des données
-        use_npy: Si True, charge les images depuis les fichiers .npy au lieu des PNG
-    
-    Returns:
-        train_loader, test_loader: DataLoaders PyTorch
-    """
-    # Charger les configurations
-    Moutput_training = np.load(os.path.join(data_dir, 'Moutput_training.npy'))
-    Moutput_test = np.load(os.path.join(data_dir, 'Moutput_test.npy'))
-    
-    # Normaliser les sorties (0-10 antennes → 0-1)
-    Moutput_training_norm = Moutput_training / 10.0
-    Moutput_test_norm = Moutput_test / 10.0
-    
-    # Créer les datasets selon le mode choisi
-    if use_npy:
-        print("📦 Chargement des images depuis les fichiers .npy")
-        train_dataset = AntennaSpecsNumpyDataset(
-            images_npy_path=os.path.join(data_dir, 'training_images_matrix.npy'),
-            Moutput=Moutput_training_norm,
-            transform=get_vit_transforms(training=True)
-        )
-        
-        test_dataset = AntennaSpecsNumpyDataset(
-            images_npy_path=os.path.join(data_dir, 'test_images_matrix.npy'),
-            Moutput=Moutput_test_norm,
-            transform=get_vit_transforms(training=False)
-        )
+    if len(pk) <= 1:
+        SSL = 0
     else:
-        print("🖼️  Chargement des images depuis les fichiers PNG")
-        train_dataset = AntennaSpecsImageDataset(
-            image_dir=os.path.join(data_dir, 'training_images'),
-            Moutput=Moutput_training_norm,
-            transform=get_vit_transforms(training=True),
-            prefix='spec_image'
-        )
-        
-        test_dataset = AntennaSpecsImageDataset(
-            image_dir=os.path.join(data_dir, 'test_images'),
-            Moutput=Moutput_test_norm,
-            transform=get_vit_transforms(training=False),
-            prefix='spec_image'
-        )
-    
-    # Créer les dataloaders
-    # Désactiver pin_memory sur MPS (pas supporté)
-    use_pin_memory = torch.cuda.is_available()
-    # persistent_workers désactivé pour économiser mémoire
-    use_persistent = False
-    
-    train_loader = torch.utils.data.DataLoader(
-        train_dataset, 
-        batch_size=batch_size, 
-        shuffle=True, 
-        num_workers=num_workers,
-        pin_memory=use_pin_memory,
-        persistent_workers=use_persistent if num_workers > 0 else False
-    )
-    
-    test_loader = torch.utils.data.DataLoader(
-        test_dataset, 
-        batch_size=batch_size, 
-        shuffle=False, 
-        num_workers=num_workers,
-        pin_memory=use_pin_memory,
-        persistent_workers=use_persistent if num_workers > 0 else False
-    )
-    
-    return train_loader, test_loader
+        pk_sorted = np.sort(pk)[::-1]
+        SSL = 20 * np.log10(pk_sorted[1] + np.finfo(float).eps)
 
+    # --- Store ---
+    Minput[:, sample_idx] = [maxVal_non_norm, SSL, HPBW, theta0deg]
 
-if __name__ == "__main__":
-    """
-    Test du dataset
-    """
-    import sys
-    
-    # Chemins
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    project_dir = os.path.dirname(script_dir)
-    data_dir = os.path.join(project_dir, 'data')
-    
-    print("\n" + "="*80)
-    print(" "*25 + "TEST DU DATASET")
-    print("="*80 + "\n")
-    
-    try:
-        train_loader, test_loader = create_dataloaders(data_dir, batch_size=4, num_workers=0)
-        
-        print(f"✅ Dataloaders créés avec succès!")
-        print(f"   - Training batches: {len(train_loader)}")
-        print(f"   - Test batches: {len(test_loader)}")
-        
-        # Charger un batch
-        images, configs = next(iter(train_loader))
-        print(f"\n📊 Exemple de batch:")
-        print(f"   - Images shape: {images.shape}")
-        print(f"   - Configs shape: {configs.shape}")
-        print(f"   - Exemple de config: {configs[0].numpy() * 10}")  # Dénormaliser
-        
-    except Exception as e:
-        print(f"❌ Erreur: {e}")
-        sys.exit(1)
-    
-    print("\n" + "="*80 + "\n")
+# ==========================================================
+# TRAIN / TEST SPLIT
+# ==========================================================
+total_cols = Minput.shape[1]
+indices = np.random.permutation(total_cols)
+
+nb_test = round(0.15 * total_cols)
+test_idx = indices[:nb_test]
+train_idx = indices[nb_test:]
+
+Minput_training  = Minput[:, train_idx]
+Moutput_training = Moutput[:, train_idx]
+
+Minput_test  = Minput[:, test_idx]
+Moutput_test = Moutput[:, test_idx]
+
+# ==========================================================
+# SAVE DATA (data/)
+# ==========================================================
+
+# --- Full dataset ---
+np.save(os.path.join(data_dir, 'Minput.npy'), Minput)
+np.save(os.path.join(data_dir, 'Moutput.npy'), Moutput)
+
+scipy.io.savemat(os.path.join(data_dir, 'Minput.mat'), {'Minput': Minput})
+scipy.io.savemat(os.path.join(data_dir, 'Moutput.mat'), {'Moutput': Moutput})
+
+# --- Training ---
+np.save(os.path.join(data_dir, 'Minput_training.npy'), Minput_training)
+np.save(os.path.join(data_dir, 'Moutput_training.npy'), Moutput_training)
+
+scipy.io.savemat(
+    os.path.join(data_dir, 'Minput_training.mat'),
+    {'Minput_training': Minput_training}
+)
+scipy.io.savemat(
+    os.path.join(data_dir, 'Moutput_training.mat'),
+    {'Moutput_training': Moutput_training}
+)
+
+# --- Test ---
+np.save(os.path.join(data_dir, 'Minput_test.npy'), Minput_test)
+np.save(os.path.join(data_dir, 'Moutput_test.npy'), Moutput_test)
+
+scipy.io.savemat(
+    os.path.join(data_dir, 'Minput_test.mat'),
+    {'Minput_test': Minput_test}
+)
+scipy.io.savemat(
+    os.path.join(data_dir, 'Moutput_test.mat'),
+    {'Moutput_test': Moutput_test}
+)
+
+print("✅ Dataset generated, split, and saved in ./data/")
